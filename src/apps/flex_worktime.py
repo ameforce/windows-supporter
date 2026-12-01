@@ -95,7 +95,7 @@ def flex_work_week(now: datetime) -> tuple[date, date]:
 
 @dataclass(frozen=True, slots=True)
 class FlexWeeklyWorkTotal:
-    """Flex's Monday–Sunday net work, including registered future shifts."""
+    """Flex's recognized minutes for Monday through Sunday, including paid leave."""
 
     week_start: date
     week_end: date
@@ -1271,8 +1271,8 @@ class _FlexWeeklyLookup:
         if not isinstance(payload, dict) or payload.get("timezone") != self.params["timezone"]:
             return None
         values = payload.get("range")
-        # For a full-week range Flex already counts registered future work in this field.
-        minutes = payload.get("totalActualWorkingMinutes")
+        # This total already includes scheduled work, overtime and recognized leave.
+        minutes = payload.get("totalRecognizedWorkingMinutes")
         if not isinstance(values, dict) or type(minutes) is not int or minutes < 0:
             return None
 
