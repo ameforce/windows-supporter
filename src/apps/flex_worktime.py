@@ -87,12 +87,18 @@ def flex_work_date(now: datetime) -> date:
     return now.astimezone(_FLEX_TIME_ZONE).date()
 
 
+def flex_work_week(now: datetime) -> tuple[date, date]:
+    today = flex_work_date(now)
+    monday = today - timedelta(days=today.weekday())
+    return monday, monday + timedelta(days=6)
+
+
 @dataclass(frozen=True, slots=True)
-class FlexWeeklyActual:
-    """Flex's actual working minutes for the inclusive dates shown."""
+class FlexWeeklyWorkTotal:
+    """Flex's Monday–Sunday net work, including registered future shifts."""
 
     week_start: date
-    through_date: date
+    week_end: date
     minutes: int
 
 
@@ -102,7 +108,7 @@ class FlexBrowserSyncResult:
 
     schedules: dict[date, "FlexDaySchedule"]
     employee_number: str = ""
-    weekly_actual: FlexWeeklyActual | None = None
+    weekly_work_total: FlexWeeklyWorkTotal | None = None
     daily_schedule_available: bool = True
 
 
@@ -1245,15 +1251,14 @@ class _FlexWeeklyLookup:
     """Collect the own-page identity and read the exact Flex week when needed."""
 
     def __init__(self, now: datetime) -> None:
-        self.through_date = flex_work_date(now)
-        self.week_start = self.through_date - timedelta(days=self.through_date.weekday())
+        self.week_start, self.week_end = flex_work_week(now)
         self.params = {
             "from": self.week_start.isoformat(),
-            "to": self.through_date.isoformat(),
+            "to": self.week_end.isoformat(),
             "timezone": "Asia/Seoul",
         }
         self.principals: set[str] = set()
-        self.captured: dict[str, FlexWeeklyActual] = {}
+        self.captured: dict[str, FlexWeeklyWorkTotal] = {}
         self.requested = False
         self.navigation_generation = 0
 
@@ -1262,20 +1267,21 @@ class _FlexWeeklyLookup:
         self.principals.clear()
         self.captured.clear()
 
-    def _parse(self, payload: Any) -> FlexWeeklyActual | None:
+    def _parse(self, payload: Any) -> FlexWeeklyWorkTotal | None:
         if not isinstance(payload, dict) or payload.get("timezone") != self.params["timezone"]:
             return None
         values = payload.get("range")
+        # For a full-week range Flex already counts registered future work in this field.
         minutes = payload.get("totalActualWorkingMinutes")
         if not isinstance(values, dict) or type(minutes) is not int or minutes < 0:
             return None
 
-        for field, day in (("from", self.week_start), ("to", self.through_date + timedelta(days=1))):
+        for field, day in (("from", self.week_start), ("to", self.week_end + timedelta(days=1))):
             bound = values.get(field)
             midnight = datetime.combine(day, datetime.min.time(), tzinfo=_FLEX_TIME_ZONE)
             if type(bound) is not int or bound != int(midnight.timestamp()) * 1000:
                 return None
-        return FlexWeeklyActual(self.week_start, self.through_date, minutes)
+        return FlexWeeklyWorkTotal(self.week_start, self.week_end, minutes)
 
     def observe(self, page, response, payload: Any) -> None:
         parts = _flex_url_parts(response.url)
@@ -1297,16 +1303,16 @@ class _FlexWeeklyLookup:
         elif summary is not None and parse_qs(parts.query, keep_blank_values=True) == {
             key: [value] for key, value in self.params.items()
         }:
-            actual = self._parse(payload)
-            if actual is not None:
-                self.captured[summary[1]] = actual
+            total = self._parse(payload)
+            if total is not None:
+                self.captured[summary[1]] = total
 
-    def reuse(self) -> FlexWeeklyActual | None:
+    def reuse(self) -> FlexWeeklyWorkTotal | None:
         if len(self.principals) == 1:
             return self.captured.get(next(iter(self.principals)))
         return None
 
-    def fetch(self, page, timeout_ms: int) -> FlexWeeklyActual | None:
+    def fetch(self, page, timeout_ms: int) -> FlexWeeklyWorkTotal | None:
         if self.requested or len(self.principals) != 1 or not _is_flex_my_work(page.url):
             return None
         self.requested = True
@@ -1323,11 +1329,11 @@ class _FlexWeeklyLookup:
                 timeout=timeout_ms,
             )
             if response.ok:
-                actual = self._parse(response.json())
+                total = self._parse(response.json())
                 if navigation_generation != self.navigation_generation:
                     return None
-                if actual is not None:
-                    self.captured[principal] = actual
+                if total is not None:
+                    self.captured[principal] = total
                 return self.reuse() if _is_flex_my_work(page.url) else None
         except Exception:
             return None
@@ -1588,10 +1594,10 @@ class FlexBrowserClient:
             except Exception:
                 time.sleep(wait_ms / 1000.0)
 
-    def _read_weekly_actual(
+    def _read_weekly_work_total(
         self, page, lookup: _FlexWeeklyLookup, deadline: float, capture_deadline: float,
         *, wait: bool,
-    ) -> FlexWeeklyActual | None:
+    ) -> FlexWeeklyWorkTotal | None:
         while len(lookup.principals) <= 1 and not self._is_stop_requested():
             if not _is_flex_my_work(getattr(page, "url", "")):
                 return None
@@ -1850,7 +1856,7 @@ class FlexBrowserClient:
         page = self._get_page()
         payloads: list[Any] = []
         weekly_lookup = _FlexWeeklyLookup(current) if return_metadata else None
-        weekly_actual = None
+        weekly_work_total = None
 
         def clear_weekly_navigation(frame) -> None:
             if weekly_lookup is not None and frame is page.main_frame and not _is_flex_my_work(frame.url):
@@ -1893,7 +1899,7 @@ class FlexBrowserClient:
                 capture_deadline = min(content_deadline, started + 0.75)
                 schedule_options = {
                     "deadline": content_deadline,
-                    "on_wait": lambda: self._read_weekly_actual(
+                    "on_wait": lambda: self._read_weekly_work_total(
                         page, weekly_lookup, content_deadline, capture_deadline, wait=False,
                     ),
                 }
@@ -1907,7 +1913,7 @@ class FlexBrowserClient:
                 **schedule_options,
             )
             if weekly_lookup is not None:
-                weekly_actual = self._read_weekly_actual(
+                weekly_work_total = self._read_weekly_work_total(
                     page, weekly_lookup, content_deadline, capture_deadline, wait=True,
                 )
         finally:
@@ -1918,9 +1924,9 @@ class FlexBrowserClient:
                     pass
 
         if ready is None:
-            if weekly_actual is not None:
+            if weekly_work_total is not None:
                 return FlexBrowserSyncResult(
-                    schedules={}, weekly_actual=weekly_actual, daily_schedule_available=False,
+                    schedules={}, weekly_work_total=weekly_work_total, daily_schedule_available=False,
                 )
             raise FlexBrowserError(
                 "Flex 근무 기록 화면에서 근무 정보 콘텐츠를 확인하지 못했습니다. Flex의 본인 근무 기록 페이지가 완전히 로드된 뒤 다시 시도해 주세요.",
@@ -1931,7 +1937,7 @@ class FlexBrowserClient:
             return FlexBrowserSyncResult(
                 schedules=parsed,
                 employee_number=detected_employee_number,
-                weekly_actual=weekly_actual,
+                weekly_work_total=weekly_work_total,
             )
         return parsed
 
