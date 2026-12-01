@@ -12,8 +12,8 @@ from datetime import date, datetime, timedelta, timezone
 import os
 import re
 import time
-from typing import Any
-from urllib.parse import urlsplit
+from typing import Any, Callable
+from urllib.parse import SplitResult, parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 
@@ -21,7 +21,16 @@ from zoneinfo import ZoneInfo
 # the browser session is not authenticated.  The older
 # ``/time-tracking/work-record/my`` route now redirects in the UI and can make
 # Playwright navigation time out before the schedule API/content is observed.
-FLEX_WEB_URL = "https://flex.team/time-tracking/my-work-record"
+_FLEX_ORIGIN = "https://flex.team"
+_FLEX_MY_WORK_PATH = "/time-tracking/my-work-record"
+FLEX_WEB_URL = f"{_FLEX_ORIGIN}{_FLEX_MY_WORK_PATH}"
+_FLEX_TIME_ZONE = timezone(timedelta(hours=9), "Asia/Seoul")
+_FLEX_SELF_STATUS = re.compile(
+    r"/api/v2/time-tracking/work-clock/users/([A-Za-z0-9_-]{1,128})/current-status"
+)
+_FLEX_WORK_SUMMARY = re.compile(
+    r"/api/v3/time-tracking/users/([A-Za-z0-9_-]{1,128})/work-schedules/summary/by-date-range"
+)
 FLEX_BROWSER_PROFILE_DIR_NAME = "flex-profile"
 # Flex's web session expires on the server side (observed: seven days after
 # the employee's login).  These browser error codes mean the employee has to
@@ -73,12 +82,28 @@ class FlexBrowserError(RuntimeError):
         self.code = str(code or "browser_error")
 
 
+def flex_work_date(now: datetime) -> date:
+    """Return the date on Flex's Seoul calendar for this instant."""
+    return now.astimezone(_FLEX_TIME_ZONE).date()
+
+
+@dataclass(frozen=True, slots=True)
+class FlexWeeklyActual:
+    """Flex's actual working minutes for the inclusive dates shown."""
+
+    week_start: date
+    through_date: date
+    minutes: int
+
+
 @dataclass(frozen=True, slots=True)
 class FlexBrowserSyncResult:
     """A browser sync result plus the employee number found in Flex."""
 
     schedules: dict[date, "FlexDaySchedule"]
     employee_number: str = ""
+    weekly_actual: FlexWeeklyActual | None = None
+    daily_schedule_available: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1188,6 +1213,133 @@ def _parse_browser_response_payloads(
     return {}, detected_employee_number
 
 
+def _flex_url_parts(url: str) -> SplitResult | None:
+    try:
+        parts = urlsplit(url)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if parts.scheme == "https" and parts.netloc == "flex.team" and not parts.fragment:
+        return parts
+    return None
+
+
+def _is_flex_my_work(url: str) -> bool:
+    parts = _flex_url_parts(url)
+    return parts is not None and parts.path.rstrip("/") == _FLEX_MY_WORK_PATH
+
+
+def _is_flex_self_status(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    target_date = payload.get("targetDate")
+    category = payload.get("category")
+    if not isinstance(target_date, str) or not isinstance(category, str) or not category.strip():
+        return False
+    try:
+        return date.fromisoformat(target_date).isoformat() == target_date
+    except ValueError:
+        return False
+
+
+class _FlexWeeklyLookup:
+    """Collect the own-page identity and read the exact Flex week when needed."""
+
+    def __init__(self, now: datetime) -> None:
+        self.through_date = flex_work_date(now)
+        self.week_start = self.through_date - timedelta(days=self.through_date.weekday())
+        self.params = {
+            "from": self.week_start.isoformat(),
+            "to": self.through_date.isoformat(),
+            "timezone": "Asia/Seoul",
+        }
+        self.principals: set[str] = set()
+        self.captured: dict[str, FlexWeeklyActual] = {}
+        self.requested = False
+        self.navigation_generation = 0
+
+    def leave_work_page(self) -> None:
+        self.navigation_generation += 1
+        self.principals.clear()
+        self.captured.clear()
+
+    def _parse(self, payload: Any) -> FlexWeeklyActual | None:
+        if not isinstance(payload, dict) or payload.get("timezone") != self.params["timezone"]:
+            return None
+        values = payload.get("range")
+        minutes = payload.get("totalActualWorkingMinutes")
+        if not isinstance(values, dict) or type(minutes) is not int or minutes < 0:
+            return None
+
+        for field, day in (("from", self.week_start), ("to", self.through_date + timedelta(days=1))):
+            bound = values.get(field)
+            midnight = datetime.combine(day, datetime.min.time(), tzinfo=_FLEX_TIME_ZONE)
+            if type(bound) is not int or bound != int(midnight.timestamp()) * 1000:
+                return None
+        return FlexWeeklyActual(self.week_start, self.through_date, minutes)
+
+    def observe(self, page, response, payload: Any) -> None:
+        parts = _flex_url_parts(response.url)
+        if parts is None:
+            return
+        self_status = _FLEX_SELF_STATUS.fullmatch(parts.path)
+        summary = _FLEX_WORK_SUMMARY.fullmatch(parts.path)
+        if self_status is None and summary is None:
+            return
+        request = response.request
+        if not response.ok or request.method != "GET":
+            return
+        frame = request.frame
+        if frame is not page.main_frame or not _is_flex_my_work(frame.url):
+            return
+        if self_status is not None:
+            if _is_flex_self_status(payload):
+                self.principals.add(self_status[1])
+        elif summary is not None and parse_qs(parts.query, keep_blank_values=True) == {
+            key: [value] for key, value in self.params.items()
+        }:
+            actual = self._parse(payload)
+            if actual is not None:
+                self.captured[summary[1]] = actual
+
+    def reuse(self) -> FlexWeeklyActual | None:
+        if len(self.principals) == 1:
+            return self.captured.get(next(iter(self.principals)))
+        return None
+
+    def fetch(self, page, timeout_ms: int) -> FlexWeeklyActual | None:
+        if self.requested or len(self.principals) != 1 or not _is_flex_my_work(page.url):
+            return None
+        self.requested = True
+        principal = next(iter(self.principals))
+        navigation_generation = self.navigation_generation
+        url = f"{_FLEX_ORIGIN}/api/v3/time-tracking/users/{principal}/work-schedules/summary/by-date-range"
+        response = None
+        try:
+            response = page.request.get(
+                url,
+                params=self.params,
+                headers={"Accept": "application/json"},
+                max_redirects=0,
+                timeout=timeout_ms,
+            )
+            if response.ok:
+                actual = self._parse(response.json())
+                if navigation_generation != self.navigation_generation:
+                    return None
+                if actual is not None:
+                    self.captured[principal] = actual
+                return self.reuse() if _is_flex_my_work(page.url) else None
+        except Exception:
+            return None
+        finally:
+            if response is not None:
+                try:
+                    response.dispose()
+                except Exception:
+                    pass
+        return None
+
+
 _TARGET_CLOSED_MARKERS = (
     "has been closed",
     "target closed",
@@ -1396,6 +1548,8 @@ class FlexBrowserClient:
         end_date: date,
         employee_number: str,
         now: datetime,
+        deadline: float | None = None,
+        on_wait: Callable[[], Any] | None = None,
     ) -> tuple[dict[date, FlexDaySchedule], str] | None:
         """Wait until Flex's actual schedule content is parseable.
 
@@ -1405,13 +1559,16 @@ class FlexBrowserClient:
         only a fail-safe; a successful content check returns immediately.
         """
 
-        deadline = time.monotonic() + self._content_timeout_sec
+        if deadline is None:
+            deadline = time.monotonic() + self._content_timeout_sec
         while True:
             if self._is_stop_requested():
                 raise FlexBrowserError(
                     "Flex 브라우저 작업이 종료되었습니다.",
                     code="cancelled",
                 )
+            if on_wait is not None:
+                on_wait()
             ready = self._ready_schedule_content(
                 page,
                 payloads,
@@ -1430,6 +1587,34 @@ class FlexBrowserClient:
                 page.wait_for_timeout(wait_ms)
             except Exception:
                 time.sleep(wait_ms / 1000.0)
+
+    def _read_weekly_actual(
+        self, page, lookup: _FlexWeeklyLookup, deadline: float, capture_deadline: float,
+        *, wait: bool,
+    ) -> FlexWeeklyActual | None:
+        while len(lookup.principals) <= 1 and not self._is_stop_requested():
+            if not _is_flex_my_work(getattr(page, "url", "")):
+                return None
+            captured = lookup.reuse()
+            if captured is not None:
+                return captured
+            if lookup.requested:
+                return None
+            wait_until = capture_deadline if lookup.principals else deadline
+            remaining = wait_until - time.monotonic()
+            if remaining <= 0:
+                break
+            if not wait:
+                return None
+            try:
+                page.wait_for_timeout(max(1, min(100, int(remaining * 1000))))
+            except Exception:
+                break
+
+        timeout_ms = min(5000, self._timeout_ms, int((deadline - time.monotonic()) * 1000))
+        if timeout_ms > 0 and not self._is_stop_requested():
+            return lookup.fetch(page, timeout_ms)
+        return None
 
     def _requires_login(self, page) -> bool:
         url = str(getattr(page, "url", "") or "").casefold()
@@ -1664,9 +1849,16 @@ class FlexBrowserClient:
             current = current.astimezone().replace(tzinfo=None)
         page = self._get_page()
         payloads: list[Any] = []
+        weekly_lookup = _FlexWeeklyLookup(current) if return_metadata else None
+        weekly_actual = None
+
+        def clear_weekly_navigation(frame) -> None:
+            if weekly_lookup is not None and frame is page.main_frame and not _is_flex_my_work(frame.url):
+                weekly_lookup.leave_work_page()
 
         def collect_response(response) -> None:
             try:
+                navigation_generation = weekly_lookup.navigation_generation if weekly_lookup is not None else None
                 resource_type = str(response.request.resource_type or "")
                 url = str(response.url or "").casefold()
                 if resource_type not in {"xhr", "fetch"}:
@@ -1676,15 +1868,35 @@ class FlexBrowserClient:
                     or any(word in url for word in _BROWSER_IDENTITY_WORDS)
                 ):
                     return
-                payload = response.json()
+                try:
+                    payload = response.json()
+                except Exception:
+                    payload = None
                 if isinstance(payload, (dict, list)):
                     payloads.append(payload)
+                if weekly_lookup is not None and navigation_generation == weekly_lookup.navigation_generation:
+                    weekly_lookup.observe(page, response, payload)
             except Exception:
                 return
 
+        listeners = [("response", collect_response)]
+        if weekly_lookup is not None:
+            listeners.insert(0, ("framenavigated", clear_weekly_navigation))
         try:
-            page.on("response", collect_response)
+            for event, callback in listeners:
+                page.on(event, callback)
             self._goto_work_page(page, wait_for_login=True)
+            schedule_options = {}
+            if weekly_lookup is not None:
+                started = time.monotonic()
+                content_deadline = started + self._content_timeout_sec
+                capture_deadline = min(content_deadline, started + 0.75)
+                schedule_options = {
+                    "deadline": content_deadline,
+                    "on_wait": lambda: self._read_weekly_actual(
+                        page, weekly_lookup, content_deadline, capture_deadline, wait=False,
+                    ),
+                }
             ready = self._wait_for_schedule_content(
                 page,
                 payloads,
@@ -1692,29 +1904,36 @@ class FlexBrowserClient:
                 end_date=end_date,
                 employee_number=employee_number,
                 now=current,
+                **schedule_options,
             )
+            if weekly_lookup is not None:
+                weekly_actual = self._read_weekly_actual(
+                    page, weekly_lookup, content_deadline, capture_deadline, wait=True,
+                )
         finally:
-            try:
-                page.remove_listener("response", collect_response)
-            except Exception:
-                pass
+            for event, callback in listeners:
+                try:
+                    page.remove_listener(event, callback)
+                except Exception:
+                    pass
 
         if ready is None:
+            if weekly_actual is not None:
+                return FlexBrowserSyncResult(
+                    schedules={}, weekly_actual=weekly_actual, daily_schedule_available=False,
+                )
             raise FlexBrowserError(
                 "Flex 근무 기록 화면에서 근무 정보 콘텐츠를 확인하지 못했습니다. Flex의 본인 근무 기록 페이지가 완전히 로드된 뒤 다시 시도해 주세요.",
                 code="schedule_not_found",
             )
         parsed, detected_employee_number = ready
-
-        def make_result(schedules: dict[date, FlexDaySchedule]):
-            if return_metadata:
-                return FlexBrowserSyncResult(
-                    schedules=schedules,
-                    employee_number=detected_employee_number,
-                )
-            return schedules
-
-        return make_result(parsed)
+        if return_metadata:
+            return FlexBrowserSyncResult(
+                schedules=parsed,
+                employee_number=detected_employee_number,
+                weekly_actual=weekly_actual,
+            )
+        return parsed
 
     def close(self) -> None:
         context = self._context
