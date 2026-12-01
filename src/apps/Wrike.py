@@ -73,8 +73,8 @@ from src.apps.flex_worktime import (
     FlexBrowserError,
     FlexBrowserSyncResult,
     FlexDaySchedule,
-    FlexWeeklyActual,
-    flex_work_date,
+    FlexWeeklyWorkTotal,
+    flex_work_week,
 )
 from src.apps.overtime_state import (
     OvertimeStateStore,
@@ -424,7 +424,7 @@ class Wrike:
         self.__flex_resync_pending_automatic_generation = None
         self.__flex_schedule_lock = threading.RLock()
         self.__flex_schedule_by_date: dict = {}
-        self.__flex_weekly_actual: FlexWeeklyActual | None = None
+        self.__flex_weekly_work_total: FlexWeeklyWorkTotal | None = None
         self.__flex_weekly_synced_at: datetime | None = None
         self.__overtime_notice_after_id = None
         self.__overtime_notice_generation = 0
@@ -1665,7 +1665,7 @@ class Wrike:
         except Exception:
             with self.__flex_schedule_lock:
                 self.__flex_sync_running = False
-                self.__flex_weekly_actual = None
+                self.__flex_weekly_work_total = None
             self.__flex_state = "error"
             self.__flex_last_error = "Flex 동기화를 시작하지 못했습니다."
             self.__flex_last_error_code = "sync_start_failed"
@@ -1684,7 +1684,7 @@ class Wrike:
         if automatic_generation is None:
             automatic_generation = self.__automatic_ui_generation
         schedules = None
-        weekly_actual = None
+        weekly_work_total = None
         detected_employee_number = ""
         error = None
         try:
@@ -1708,7 +1708,7 @@ class Wrike:
             if ok:
                 if isinstance(result, FlexBrowserSyncResult):
                     schedules = result.schedules
-                    weekly_actual = result.weekly_actual
+                    weekly_work_total = result.weekly_work_total
                     if not result.daily_schedule_available:
                         error = ("Flex 일별 근무 정보를 확인하지 못했습니다.", "schedule_not_found")
                     detected_employee_number = str(
@@ -1728,7 +1728,7 @@ class Wrike:
                 schedules,
                 detected_employee_number,
                 error,
-                weekly_actual=weekly_actual,
+                weekly_work_total=weekly_work_total,
                 announce=bool(announce),
                 source=source,
                 automatic_generation=automatic_generation,
@@ -1753,7 +1753,7 @@ class Wrike:
         detected_employee_number: str,
         error: tuple[str, str] | None,
         *,
-        weekly_actual: FlexWeeklyActual | None = None,
+        weekly_work_total: FlexWeeklyWorkTotal | None = None,
         announce: bool = False,
         source: str | None = None,
         automatic_generation: int | None = None,
@@ -1783,9 +1783,9 @@ class Wrike:
             previous_state, _previous_error, previous_code = (
                 self.__flex_status_before_sync
             )
-            self.__flex_weekly_actual = weekly_actual
+            self.__flex_weekly_work_total = weekly_work_total
             self.__flex_weekly_synced_at = (
-                self.__lib.datetime.now() if weekly_actual is not None else None
+                self.__lib.datetime.now() if weekly_work_total is not None else None
             )
             if error is not None:
                 error_code = self.__safe_flex_error_code(error[1] if len(error) > 1 else "")
@@ -2248,19 +2248,17 @@ class Wrike:
         if not self.__flex_enabled:
             return WorktimePanelLine("이번 주 52시간 · Flex 연동 꺼짐", "#6B7280")
         with self.__flex_schedule_lock:
-            actual = self.__flex_weekly_actual
+            total = self.__flex_weekly_work_total
             synced_at = self.__flex_weekly_synced_at
-        today = flex_work_date(now)
         max_age = timedelta(seconds=2 * self.__flex_poll_interval_sec)
         if (
-            actual is None
-            or actual.week_start != today - timedelta(days=today.weekday())
-            or actual.through_date != today
+            total is None
+            or (total.week_start, total.week_end) != flex_work_week(now)
             or synced_at is None
             or not timedelta(0) <= now - synced_at <= max_age
         ):
-            return WorktimePanelLine("이번 주 Flex 실근무 · 52시간 기준 확인 불가", "#6B7280")
-        remaining = WEEKLY_WORK_LIMIT_MINUTES - actual.minutes
+            return WorktimePanelLine("이번 주 Flex 예상 근무 · 52시간 기준 확인 불가", "#6B7280")
+        remaining = WEEKLY_WORK_LIMIT_MINUTES - total.minutes
         if remaining < 0:
             balance, color = f"52시간보다 {self.__format_minutes(-remaining)} 초과", "#B91C1C"
         elif remaining == 0:
@@ -2268,7 +2266,7 @@ class Wrike:
         else:
             balance, color = f"52시간까지 {self.__format_minutes(remaining)} 남음", "#111827"
         return WorktimePanelLine(
-            f"이번 주 Flex 실근무 {self.__format_minutes(actual.minutes)} · {balance}", color
+            f"이번 주 Flex 예상 근무 {self.__format_minutes(total.minutes)} · {balance}", color
         )
 
     @staticmethod
@@ -8795,7 +8793,7 @@ class Wrike:
                 self.__flex_sync_generation += 1
                 self.__flex_sync_running = False
                 self.__flex_schedule_by_date = {}
-                self.__flex_weekly_actual = None
+                self.__flex_weekly_work_total = None
                 self.__flex_weekly_synced_at = None
                 self.__flex_last_success_ts = None
                 self.__flex_last_error = ""
