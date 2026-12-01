@@ -1567,6 +1567,8 @@ class FlexBrowserClient:
                     "Flex 브라우저 작업이 종료되었습니다.",
                     code="cancelled",
                 )
+            if on_wait is not None:
+                on_wait()
             ready = self._ready_schedule_content(
                 page,
                 payloads,
@@ -1577,8 +1579,6 @@ class FlexBrowserClient:
             )
             if ready is not None:
                 return ready
-            if on_wait is not None:
-                on_wait()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None

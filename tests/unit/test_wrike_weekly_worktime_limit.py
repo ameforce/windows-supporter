@@ -63,9 +63,10 @@ class FlexReportedWeeklyActualTests(unittest.TestCase):
         status_delay: float = 0.0,
         conflicting_status: str | None = None,
         daily_content: bool = True,
+        daily_during_get: bool = False,
         status_code: int = 200,
     ) -> tuple[FlexBrowserSyncResult, Mock]:
-        client = FlexBrowserClient(self.enterContext(tempfile.TemporaryDirectory()))
+        client = FlexBrowserClient(self.enterContext(tempfile.TemporaryDirectory()), content_timeout_sec=5)
         page = Mock(url=FLEX_WEB_URL, main_frame=Mock(url=FLEX_WEB_URL))
         listeners = {}
         page.on.side_effect = listeners.__setitem__
@@ -112,8 +113,10 @@ class FlexReportedWeeklyActualTests(unittest.TestCase):
                 self._summary(3999, start=start, through=through),
                 frame=page.main_frame if summary_in_main_frame else Mock(url=FLEX_WEB_URL),
             )
-            if not daily_content:
-                return
+            if daily_content and not daily_during_get:
+                capture_daily()
+
+        def capture_daily():
             day = self._TODAY.isoformat()
             capture(f"https://flex.team/api/v3/time-tracking/users/{self._SELF}/work-schedules", {
                 "userWorkSchedules": [{
@@ -131,6 +134,12 @@ class FlexReportedWeeklyActualTests(unittest.TestCase):
             })
 
         def get(url, *, params=None, **_kwargs):
+            nonlocal elapsed
+            if daily_during_get:
+                capture_daily()
+                elapsed += _kwargs["timeout"] / 1000
+                if status_code == 0:
+                    raise TimeoutError("weekly summary timed out")
             if conflicting_status == "during_get":
                 capture_status(self._OTHER)
             request_url = f"{url}?{urlencode(params)}" if params else url
@@ -225,6 +234,14 @@ class FlexReportedWeeklyActualTests(unittest.TestCase):
 
         self._assert_exact_week_get(get)
         self.assertEqual(result.weekly_actual, FlexWeeklyActual(self._MONDAY, self._TODAY, 3119))
+
+    def test_daily_response_arriving_during_a_deadline_length_weekly_request_is_preserved(self) -> None:
+        for status in (200, 0):
+            with self.subTest(status=status):
+                result, get = self._fetch(self._summary(3120), daily_during_get=True, status_code=status)
+                self._assert_exact_week_get(get)
+                expected = FlexWeeklyActual(self._MONDAY, self._TODAY, 3120) if status else None
+                self.assertEqual(result.weekly_actual, expected)
 
     def test_exact_week_get_survives_missing_daily_schedule_content(self) -> None:
         result, get = self._fetch(self._summary(3120), daily_content=False)
