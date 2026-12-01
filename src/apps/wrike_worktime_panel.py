@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date as date_type
 import math
 import re
@@ -74,7 +74,7 @@ _SYNC_COLORS = {
 
 @dataclass(frozen=True, slots=True)
 class WorktimePanelLine:
-    """One colored detail line in the today's-work section."""
+    """One colored line in the worktime panel."""
 
     text: str
     color: str
@@ -277,9 +277,14 @@ class WorktimePanelModel:
     overtime_state: WorktimeOvertimeState | None = None
     flex_pending: tuple[WorktimeFlexPendingRecord, ...] = ()
     break_return_prompt: WorktimeBreakReturnPrompt | None = None
+    week_heading: WorktimePanelLine = field(
+        default_factory=lambda: WorktimePanelLine("월요일 - 일요일", _TEXT)
+    )
 
     def __post_init__(self) -> None:
         _require_string(self.week_range, name="week_range")
+        if not isinstance(self.week_heading, WorktimePanelLine):
+            raise TypeError("week_heading must be a WorktimePanelLine")
         _require_string(self.sync_text, name="sync_text")
         _require_nonempty_string(self.sync_state, name="sync_state")
         if not isinstance(self.today_lines, tuple):
@@ -1778,14 +1783,15 @@ class WorktimeQuickPanel:
             highlightbackground=_BORDER,
         )
         week_card.pack(fill="x", pady=(0, section_gap))
-        tk.Label(
+        week_heading_label = tk.Label(
             week_card,
-            text="월요일 - 일요일",
+            text=model.week_heading.text,
             bg=_CARD_BG,
-            fg=_TEXT,
+            fg=model.week_heading.color,
             anchor="w",
             font=("Segoe UI", 9 if compact else 10, "bold"),
-        ).pack(
+        )
+        week_heading_label.pack(
             fill="x",
             padx=8 if compact else 10,
             pady=(1, 0) if compact else (7, 3),
@@ -2361,6 +2367,7 @@ class WorktimeQuickPanel:
             "auxiliary_lead_card": auxiliary_lead_card,
             "detail_card": detail_card,
             "week_range": week_range_label,
+            "week_heading": week_heading_label,
             "sync": sync_label,
             "today_lines": tuple(today_line_labels),
             "rows": tuple(row_widgets),
@@ -2425,6 +2432,9 @@ class WorktimeQuickPanel:
         widgets = self._widgets
         row_font_size = 8 if self._uses_compact_density() else 9
         widgets["week_range"].configure(text=model.week_range)
+        widgets["week_heading"].configure(
+            text=model.week_heading.text, fg=model.week_heading.color
+        )
         widgets["sync"].configure(
             text=f"동기화 · {model.sync_text}",
             fg=self._sync_color(model),
