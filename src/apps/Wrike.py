@@ -2247,6 +2247,7 @@ class Wrike:
     def __weekly_limit_line(self, now: datetime) -> WorktimePanelLine:
         if not self.__flex_enabled:
             return WorktimePanelLine("이번 주 52시간 · Flex 연동 꺼짐", "#6B7280")
+        label = "이번 주 Flex 인정시간(연차 포함)"
         with self.__flex_schedule_lock:
             total = self.__flex_weekly_work_total
             synced_at = self.__flex_weekly_synced_at
@@ -2257,7 +2258,7 @@ class Wrike:
             or synced_at is None
             or not timedelta(0) <= now - synced_at <= max_age
         ):
-            return WorktimePanelLine("이번 주 Flex 예상 근무 · 52시간 기준 확인 불가", "#6B7280")
+            return WorktimePanelLine(f"{label} · 52시간 기준 확인 불가", "#6B7280")
         remaining = WEEKLY_WORK_LIMIT_MINUTES - total.minutes
         if remaining < 0:
             balance, color = f"52시간보다 {self.__format_minutes(-remaining)} 초과", "#B91C1C"
@@ -2266,7 +2267,7 @@ class Wrike:
         else:
             balance, color = f"52시간까지 {self.__format_minutes(remaining)} 남음", "#111827"
         return WorktimePanelLine(
-            f"이번 주 Flex 예상 근무 {self.__format_minutes(total.minutes)} · {balance}", color
+            f"{label} {self.__format_minutes(total.minutes)} · {balance}", color
         )
 
     @staticmethod

@@ -17,9 +17,10 @@ from src.apps.flex_worktime import (
 from src.apps.Wrike import Wrike
 
 
-_BELOW_LIMIT = "이번 주 Flex 예상 근무 51시간 59분 · 52시간까지 1분 남음"
-_AT_LIMIT = "이번 주 Flex 예상 근무 52시간 · 52시간 도달 (잔여 0분)"
-_ABOVE_LIMIT = "이번 주 Flex 예상 근무 52시간 1분 · 52시간보다 1분 초과"
+_RECOGNIZED_LABEL = "이번 주 Flex 인정시간(연차 포함)"
+_BELOW_LIMIT = f"{_RECOGNIZED_LABEL} 51시간 59분 · 52시간까지 1분 남음"
+_AT_LIMIT = f"{_RECOGNIZED_LABEL} 52시간 · 52시간 도달 (잔여 0분)"
+_ABOVE_LIMIT = f"{_RECOGNIZED_LABEL} 52시간 1분 · 52시간보다 1분 초과"
 _SEOUL = timezone(timedelta(hours=9))
 
 
@@ -37,7 +38,7 @@ class FlexWeeklyWorkTotalTests(unittest.TestCase):
 
     @classmethod
     def _summary(
-        cls, minutes: int | None, *, start: date = _MONDAY, end: date = _SUNDAY
+        cls, minutes: int | None, *, start: date = _MONDAY, end: date = _SUNDAY,
     ) -> dict:
         midnight = datetime.min.time()
         result = {
@@ -46,11 +47,12 @@ class FlexWeeklyWorkTotalTests(unittest.TestCase):
                 "from": int(datetime.combine(start, midnight, _SEOUL).timestamp() * 1000),
                 "to": int(datetime.combine(end + timedelta(days=1), midnight, _SEOUL).timestamp() * 1000),
             },
-            "totalRecognizedWorkingMinutes": 3400,
+            "totalActualWorkingMinutes": 2700,
             "totalTimeOffMinutes": 120,
+            "totalOverWorkingMinutes": 80,
         }
         if minutes is not None:
-            result["totalActualWorkingMinutes"] = minutes
+            result["totalRecognizedWorkingMinutes"] = minutes
         return result
 
     def _fetch(
@@ -188,6 +190,24 @@ class FlexWeeklyWorkTotalTests(unittest.TestCase):
         self._assert_exact_week_get(get)
         self.assertEqual(result.weekly_work_total, FlexWeeklyWorkTotal(self._MONDAY, self._SUNDAY, 3119))
 
+    def test_only_recognized_minutes_are_used_across_the_52_hour_boundary(self) -> None:
+        for recognized, actual in ((3119, 3130), (3120, 2980), (3121, 2980)):
+            with self.subTest(recognized=recognized, actual=actual):
+                body = self._summary(recognized)
+                body["totalActualWorkingMinutes"] = actual
+                result, get = self._fetch(body)
+                self._assert_exact_week_get(get)
+                self.assertEqual(
+                    result.weekly_work_total,
+                    FlexWeeklyWorkTotal(self._MONDAY, self._SUNDAY, recognized),
+                )
+
+        recognized_only = self._summary(3120)
+        for other in ("totalActualWorkingMinutes", "totalTimeOffMinutes", "totalOverWorkingMinutes"):
+            del recognized_only[other]
+        result, _ = self._fetch(recognized_only)
+        self.assertEqual(result.weekly_work_total, FlexWeeklyWorkTotal(self._MONDAY, self._SUNDAY, 3120))
+
     def test_zero_total_is_valid_and_missing_or_incomplete_week_is_unavailable(self) -> None:
         valid_zero, _ = self._fetch(self._summary(0))
         self.assertEqual(valid_zero.weekly_work_total, FlexWeeklyWorkTotal(self._MONDAY, self._SUNDAY, 0))
@@ -199,6 +219,14 @@ class FlexWeeklyWorkTotalTests(unittest.TestCase):
             self._summary(3119, start=date(2026, 12, 6)),
         ):
             with self.subTest(body=body):
+                result, _ = self._fetch(body)
+                self.assertIsNone(result.weekly_work_total)
+
+    def test_invalid_recognized_minutes_do_not_fall_back_to_other_totals(self) -> None:
+        for invalid in (None, "3120", 3120.0, True, -1):
+            with self.subTest(value=invalid, value_type=type(invalid).__name__):
+                body = self._summary(None)
+                body["totalRecognizedWorkingMinutes"] = invalid
                 result, _ = self._fetch(body)
                 self.assertIsNone(result.weekly_work_total)
 
@@ -355,13 +383,10 @@ class WrikeWeeklyWorktimeLimitTests(unittest.TestCase):
 
     def _assert_week_unavailable(self, *, overtime: bool = True) -> None:
         line = self._assert_shared_weekly_line(overtime=overtime)
-        self.assertIn("확인 불가", line)
-        for false_balance in ("남음", "도달", "초과", "예상 근무 0분"):
-            self.assertNotIn(false_balance, line)
+        self.assertEqual(line, f"{_RECOGNIZED_LABEL} · 52시간 기준 확인 불가")
 
-    def test_flex_forecast_uses_the_official_total_once_across_all_views(self) -> None:
-        # The Flex total already includes today's final 91 minutes and two weekend shifts.
-        self._sync(2788 + 91 + 2 * 120)
+    def test_flex_recognized_hours_use_the_official_total_once_across_all_views(self) -> None:
+        self._sync(3119)
         today_plan = self.wrike._Wrike__flex_schedule_for_day(_Clock.current.date())
         self.assertEqual(today_plan.scheduled_quit.time(), time(17))
         for weekend in (date(2026, 12, 12), date(2026, 12, 13)):
@@ -385,7 +410,7 @@ class WrikeWeeklyWorktimeLimitTests(unittest.TestCase):
         self._sync(0)
         self.assertEqual(
             self._assert_shared_weekly_line(),
-            "이번 주 Flex 예상 근무 0분 · 52시간까지 52시간 남음",
+            f"{_RECOGNIZED_LABEL} 0분 · 52시간까지 52시간 남음",
         )
 
         self._sync(None)
@@ -450,7 +475,7 @@ class WrikeWeeklyWorktimeLimitTests(unittest.TestCase):
         self._sync(0)
         self.assertEqual(
             self._assert_shared_weekly_line(overtime=False),
-            "이번 주 Flex 예상 근무 0분 · 52시간까지 52시간 남음",
+            f"{_RECOGNIZED_LABEL} 0분 · 52시간까지 52시간 남음",
         )
 
     def test_week_changes_at_seoul_midnight_even_with_a_different_workstation_date(self) -> None:
@@ -462,7 +487,7 @@ class WrikeWeeklyWorktimeLimitTests(unittest.TestCase):
         )))
 
         line = self.wrike._Wrike__weekly_limit_line(_Clock.current)
-        self.assertEqual(line.text, "이번 주 Flex 예상 근무 2시간 · 52시간까지 50시간 남음")
+        self.assertEqual(line.text, f"{_RECOGNIZED_LABEL} 2시간 · 52시간까지 50시간 남음")
 
 
 if __name__ == "__main__":
