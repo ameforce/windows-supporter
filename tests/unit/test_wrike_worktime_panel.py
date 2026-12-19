@@ -904,6 +904,26 @@ class WorktimeQuickPanelTests(unittest.TestCase):
         update.assert_not_called()
         reconcile.assert_not_called()
 
+    def test_wrike_week_total_refreshes_in_place_independently_of_flex(self) -> None:
+        root = _FakeRoot()
+        fake_tk = _FakeTk()
+        flex = WorktimePanelLine("이번 주 Flex 인정시간(연차 포함) 52시간", "#92400E")
+        total = WorktimePanelLine("이번 주 Wrike 합계 조회 중", "#6B7280")
+        holder = {"model": replace(_model(), week_heading=flex, wrike_week_total=total)}
+        panel, _, _ = _make_panel(root, fake_tk, holder)
+        panel.show(activate=False)
+        label = panel._widgets["wrike_week_total"]
+        self.assertEqual(label.kwargs["text"], total.text)
+
+        updated = WorktimePanelLine("이번 주 Wrike 합계 37시간 5분", "#2563EB")
+        holder["model"] = replace(holder["model"], wrike_week_total=updated)
+        self.assertTrue(panel.refresh_now())
+        self.assertIs(panel._widgets["wrike_week_total"], label)
+        self.assertEqual(label.kwargs["text"], updated.text)
+        self.assertEqual(label.kwargs["fg"], updated.color)
+        self.assertEqual(panel._widgets["week_heading"].kwargs["text"], flex.text)
+        self.assertEqual(panel._widgets["week_heading"].kwargs["fg"], flex.color)
+
     def test_in_place_week_refresh_preserves_widgets_and_reconciles_selection(self) -> None:
         root = _FakeRoot()
         fake_tk = _FakeTk()

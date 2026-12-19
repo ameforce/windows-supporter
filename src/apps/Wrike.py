@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import copy
 import hashlib
 import json
@@ -84,6 +84,7 @@ from src.apps.overtime_state import (
 from src.apps.wrike_timelog_snapshot import (
     TimelogDay,
     TimelogSnapshotState,
+    WeeklyTimelogSnapshot,
     WrikeTimelogSnapshotStore,
     apply_stale_threshold,
     error_from_last_good,
@@ -2243,6 +2244,20 @@ class Wrike:
         with self.__flex_schedule_lock:
             value = self.__flex_schedule_by_date.get(key)
         return value if isinstance(value, FlexDaySchedule) else None
+
+    def __wrike_week_total_line(
+        self, snapshot: WeeklyTimelogSnapshot, week_start: date
+    ) -> WorktimePanelLine:
+        label = "이번 주 Wrike 합계"
+        # A refresh can retain the previous week's Monday-to-Sunday snapshot.
+        total = snapshot.total_recorded_minutes
+        if total is None or snapshot.partial or snapshot.days[0].date != week_start:
+            status = "조회 중" if snapshot.state is TimelogSnapshotState.LOADING else "조회 불가"
+            return WorktimePanelLine(f"{label} {status}", "#6B7280")
+        text = f"{label} {self.__format_minutes(total)}"
+        if snapshot.state is not TimelogSnapshotState.FRESH:
+            return WorktimePanelLine(f"{text} (마지막 동기화 기준)", "#6B7280")
+        return WorktimePanelLine(text, "#2563EB")
 
     def __weekly_limit_line(self, now: datetime) -> WorktimePanelLine:
         if not self.__flex_enabled:
@@ -4507,6 +4522,7 @@ class Wrike:
             ),
             sync_text=sync_text,
             sync_state=sync_state,
+            wrike_week_total=self.__wrike_week_total_line(snapshot, week_start),
             week_heading=self.__weekly_limit_line(now),
             today_lines=today_lines,
             target_minutes=int(today_plan.get("target_net_minutes", 0)),
