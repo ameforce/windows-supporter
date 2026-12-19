@@ -280,11 +280,16 @@ class WorktimePanelModel:
     week_heading: WorktimePanelLine = field(
         default_factory=lambda: WorktimePanelLine("월요일 - 일요일", _TEXT)
     )
+    wrike_week_total: WorktimePanelLine = field(
+        default_factory=lambda: WorktimePanelLine("이번 주 Wrike 합계 조회 불가", _MUTED)
+    )
 
     def __post_init__(self) -> None:
         _require_string(self.week_range, name="week_range")
         if not isinstance(self.week_heading, WorktimePanelLine):
             raise TypeError("week_heading must be a WorktimePanelLine")
+        if not isinstance(self.wrike_week_total, WorktimePanelLine):
+            raise TypeError("wrike_week_total must be a WorktimePanelLine")
         _require_string(self.sync_text, name="sync_text")
         _require_nonempty_string(self.sync_state, name="sync_state")
         if not isinstance(self.today_lines, tuple):
@@ -1783,19 +1788,21 @@ class WorktimeQuickPanel:
             highlightbackground=_BORDER,
         )
         week_card.pack(fill="x", pady=(0, section_gap))
-        week_heading_label = tk.Label(
-            week_card,
-            text=model.week_heading.text,
-            bg=_CARD_BG,
-            fg=model.week_heading.color,
-            anchor="w",
-            font=("Segoe UI", 9 if compact else 10, "bold"),
-        )
-        week_heading_label.pack(
-            fill="x",
-            padx=8 if compact else 10,
-            pady=(1, 0) if compact else (7, 3),
-        )
+        week_labels = {}
+        for key, line, padding in (
+            ("wrike_week_total", model.wrike_week_total, (1, 0) if compact else (7, 0)),
+            ("week_heading", model.week_heading, (0, 0) if compact else (0, 3)),
+        ):
+            label = tk.Label(
+                week_card,
+                text=line.text,
+                bg=_CARD_BG,
+                fg=line.color,
+                anchor="w",
+                font=("Segoe UI", 9 if compact else 10, "bold"),
+            )
+            label.pack(fill="x", padx=8 if compact else 10, pady=padding)
+            week_labels[key] = label
         row_widgets = []
         for row_index, row in enumerate(model.rows):
             selected = row.date_key == self._selected_date_key
@@ -2367,7 +2374,7 @@ class WorktimeQuickPanel:
             "auxiliary_lead_card": auxiliary_lead_card,
             "detail_card": detail_card,
             "week_range": week_range_label,
-            "week_heading": week_heading_label,
+            **week_labels,
             "sync": sync_label,
             "today_lines": tuple(today_line_labels),
             "rows": tuple(row_widgets),
@@ -2432,6 +2439,9 @@ class WorktimeQuickPanel:
         widgets = self._widgets
         row_font_size = 8 if self._uses_compact_density() else 9
         widgets["week_range"].configure(text=model.week_range)
+        widgets["wrike_week_total"].configure(
+            text=model.wrike_week_total.text, fg=model.wrike_week_total.color
+        )
         widgets["week_heading"].configure(
             text=model.week_heading.text, fg=model.week_heading.color
         )

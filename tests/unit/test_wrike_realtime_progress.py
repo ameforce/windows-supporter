@@ -29,7 +29,9 @@ from src.apps.wrike_timelog_snapshot import (
     TimelogSnapshotState,
     WrikeTimelogSnapshotStore,
     apply_stale_threshold,
+    error_from_last_good,
     loading_from_last_good,
+    make_error_snapshot,
     make_fresh_snapshot,
     make_loading_snapshot,
 )
@@ -3499,6 +3501,38 @@ class WrikeRealtimeProgressIntegrationTest(unittest.TestCase):
         self.assertEqual(restored.state, TimelogSnapshotState.STALE)
         self.assertEqual(restored.recorded_minutes_for(date(2026, 4, 6)), 60)
 
+    def test_panel_wrike_total_includes_weekend_and_expires_on_monday(self) -> None:
+        wrike = self._new_wrike()
+        _FrozenDateTime.current = datetime(2026, 4, 12, 23, 59)
+        snapshot = self._fresh_snapshot(
+            (480, 480, 480, 480, 480, 60, 35), fetched_at=_FrozenDateTime.current
+        )
+        self._install_snapshot(wrike, snapshot)
+        model = wrike._Wrike__build_worktime_panel_model()
+        self.assertEqual(model.wrike_week_total.text, "이번 주 Wrike 합계 41시간 35분")
+
+        _FrozenDateTime.current += timedelta(minutes=1)
+        model = wrike._Wrike__build_worktime_panel_model()
+        self.assertEqual(model.wrike_week_total.text, "이번 주 Wrike 합계 조회 불가")
+
+    def test_panel_wrike_total_distinguishes_zero_missing_and_cached_data(self) -> None:
+        wrike = self._new_wrike()
+        fresh = self._fresh_snapshot((90, 0, 0, 0, 0, 0, 0))
+        cached = "1시간 30분 (마지막 동기화 기준)"
+        for snapshot, expected in (
+            (self._fresh_snapshot(), "0분"),
+            (make_loading_snapshot(generation=1), "조회 중"),
+            (make_error_snapshot(generation=1, error_code="request_failed"), "조회 불가"),
+            (replace(fresh, partial=True), "조회 불가"),
+            (replace(fresh, state=TimelogSnapshotState.STALE), cached),
+            (loading_from_last_good(fresh, generation=2), cached),
+            (error_from_last_good(fresh, generation=2, error_code="request_failed"), cached),
+        ):
+            with self.subTest(state=snapshot.state, expected=expected):
+                self._install_snapshot(wrike, snapshot)
+                model = wrike._Wrike__build_worktime_panel_model()
+                self.assertEqual(model.wrike_week_total.text, f"이번 주 Wrike 합계 {expected}")
+
     def test_weekly_model_uses_explicit_plan_weekends_future_vacation_and_recorded_actual(self) -> None:
         wrike = self._new_wrike()
         _FrozenDateTime.current = datetime(2026, 4, 9, 23, 55)
@@ -3538,6 +3572,7 @@ class WrikeRealtimeProgressIntegrationTest(unittest.TestCase):
         self.assertNotIn("5시간 55분", overview_rows[-1][0])
         today_text = "\n".join(line.text for line in model.today_lines)
         self.assertIn("Wrike 기록 8시간 30분", today_text)
+        self.assertEqual(model.wrike_week_total.text, "이번 주 Wrike 합계 32시간 30분")
         self.assertIn("현재 기대 9시간", today_text)
         self.assertIn("현재 기준 부족 30분", today_text)
         self.assertIn("출근 08:00", today_text)
