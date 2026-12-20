@@ -259,6 +259,29 @@ def _run_google_calendar_resource_smoke() -> int:
     return 0 if isinstance(result, GoogleCalendarSuccess) else 1
 
 
+def _run_comtypes_runtime_smoke() -> int:
+    import comtypes.client
+
+    # A successful import alone can still mean comtypes fell back to shared TEMP.
+    bundle = getattr(sys, "_MEIPASS", None)
+    if not bundle or not comtypes.client.gen_dir:
+        return 1
+    expected = os.path.join(bundle, "comtypes", "gen")
+    try:
+        if not os.path.samefile(comtypes.client.gen_dir, expected):
+            return 1
+        uia = comtypes.client.GetModule("UIAutomationCore.dll")
+        client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
+    except Exception:
+        # Avoid an unattended PyInstaller error dialog during the build.
+        if sys.stderr is not None:
+            import traceback
+
+            traceback.print_exc()
+        return 1
+    return 0 if client else 1
+
+
 def _run_tcl_runtime_smoke() -> int:
     # Exercise the exact frozen-runtime contract that produced the startup
     # crash: Tcl_Init must locate init.tcl and Tk_Init must locate tk.tcl
@@ -281,6 +304,8 @@ def main() -> None:
         raise SystemExit(_run_google_calendar_resource_smoke())
     if "--codex-usage-worker-smoke" in sys.argv:
         raise SystemExit(run_process_boundary_smoke())
+    if "--comtypes-runtime-smoke" in sys.argv:
+        raise SystemExit(_run_comtypes_runtime_smoke())
     if "--tcl-runtime-smoke" in sys.argv:
         raise SystemExit(_run_tcl_runtime_smoke())
     if run_update_handoff_from_argv(sys.argv):
