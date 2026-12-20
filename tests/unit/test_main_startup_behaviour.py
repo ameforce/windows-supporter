@@ -1,3 +1,5 @@
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -165,6 +167,29 @@ class _FakeInstanceLock:
 
 
 class MainStartupBehaviourUnitTest(unittest.TestCase):
+    def test_comtypes_smoke_rejects_writable_cache_outside_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / "bundle"
+            (bundle / "comtypes" / "gen").mkdir(parents=True)
+            with (
+                patch.object(main.sys, "_MEIPASS", str(bundle), create=True),
+                patch("comtypes.client.gen_dir", temp),
+                patch("comtypes.client.GetModule") as generate,
+            ):
+                self.assertEqual(main._run_comtypes_runtime_smoke(), 1)
+                generate.assert_not_called()
+
+    def test_comtypes_smoke_exits_before_starting_main_app(self) -> None:
+        with (
+            patch.object(main.sys, "argv", ["app.exe", "--comtypes-runtime-smoke"]),
+            patch.object(main, "_run_comtypes_runtime_smoke", return_value=1),
+            patch.object(main, "_acquire_single_instance_lock") as acquire,
+            self.assertRaises(SystemExit) as result,
+        ):
+            main.main()
+        self.assertEqual(result.exception.code, 1)
+        acquire.assert_not_called()
+
     def setUp(self) -> None:
         _FakeUi.instances = []
         _FakeUpdater.instances = []

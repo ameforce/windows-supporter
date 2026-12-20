@@ -33,6 +33,7 @@ class RuntimeLifecycleTest(unittest.TestCase):
         for args in (
             ["app.exe", "--google-calendar-resource-smoke"],
             ["app.exe", "--codex-usage-worker-smoke"],
+            ["app.exe", "--comtypes-runtime-smoke"],
             ["app.exe", "--windows-supporter-update-handoff", "state.json"],
             ["app.exe", "--lid-power-watchdog"],
             ["app.exe", "--lid-power-runtime-canary"],
