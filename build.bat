@@ -1,5 +1,6 @@
 @ECHO OFF
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 
 REM Variables
 set "EXE_BASE=windows-supporter"
@@ -135,7 +136,7 @@ echo [ Success !! ]
 REM Build the executable
 echo | set /p="Building %MAIN_SOURCE% to %EXE_NAME%..."
 call :clear_log
-"%WINDOWS_SUPPORTER_UV_EXE%" run --locked python -m PyInstaller -n "%EXE_BASE%" --onefile --noconsole --workpath "%WINDOWS_SUPPORTER_BUILD_WORKSPACE%\work" --specpath "%WINDOWS_SUPPORTER_BUILD_WORKSPACE%\spec" --distpath "%CURRENT_DIR%dist" --runtime-tmpdir "%%LOCALAPPDATA%%\windows-supporter\runtime" --icon "%CURRENT_DIR%src\utils\windows_supporter.ico" --version-file "%VERSION_FILE%" --paths "%BUILD_GENERATED_DIR%" --hidden-import windows_supporter_build_info --collect-all playwright --add-data "%CURRENT_DIR%src\utils\windows_supporter.ico;src\utils" --add-data "%CURRENT_DIR%src\apps\resources\google_desktop_oauth.json;src\apps\resources" --add-data "%BUILD_GENERATED_DIR%\tcltk\_tcl_data;_tcl_data" --add-data "%BUILD_GENERATED_DIR%\tcltk\_tk_data;_tk_data" "%CURRENT_DIR%%MAIN_SOURCE%" > "%STEP_LOG%" 2>&1
+"%WINDOWS_SUPPORTER_UV_EXE%" run --locked python -m PyInstaller -n "%EXE_BASE%" --onefile --noconsole --workpath "%WINDOWS_SUPPORTER_BUILD_WORKSPACE%\work" --specpath "%WINDOWS_SUPPORTER_BUILD_WORKSPACE%\spec" --distpath "%CURRENT_DIR%dist" --runtime-tmpdir "%%LOCALAPPDATA%%\windows-supporter\runtime" --icon "%CURRENT_DIR%src\utils\windows_supporter.ico" --version-file "%VERSION_FILE%" --paths "%BUILD_GENERATED_DIR%" --hidden-import windows_supporter_build_info --collect-all playwright --add-data "%CURRENT_DIR%tools\frozen\comtypes\gen\__init__.py;comtypes\gen" --add-data "%CURRENT_DIR%src\utils\windows_supporter.ico;src\utils" --add-data "%CURRENT_DIR%src\apps\resources\google_desktop_oauth.json;src\apps\resources" --add-data "%BUILD_GENERATED_DIR%\tcltk\_tcl_data;_tcl_data" --add-data "%BUILD_GENERATED_DIR%\tcltk\_tk_data;_tk_data" "%CURRENT_DIR%%MAIN_SOURCE%" > "%STEP_LOG%" 2>&1
 if errorlevel 1 (
   echo Failure
   echo PyInstaller build failed.
@@ -154,7 +155,7 @@ if not exist "dist\%EXE_NAME%" (
   call :print_log
   exit /b 1
 )
-"%WINDOWS_SUPPORTER_UV_EXE%" run --locked python "tools\verify_pyinstaller_archive.py" "dist\%EXE_NAME%" --entry "playwright\driver\node.exe" --entry "src\apps\resources\google_desktop_oauth.json" --entry "_tcl_data\init.tcl" --entry "_tk_data\tk.tcl" --match-file ".venv\Lib\site-packages\playwright\driver\node.exe" --match-file "src\apps\resources\google_desktop_oauth.json" --match-file "%BUILD_GENERATED_DIR%\tcltk\_tcl_data\init.tcl" --match-file "%BUILD_GENERATED_DIR%\tcltk\_tk_data\tk.tcl" > "%STEP_LOG%" 2>&1
+"%WINDOWS_SUPPORTER_UV_EXE%" run --locked python "tools\verify_pyinstaller_archive.py" "dist\%EXE_NAME%" --entry "playwright\driver\node.exe" --entry "src\apps\resources\google_desktop_oauth.json" --entry "_tcl_data\init.tcl" --entry "_tk_data\tk.tcl" --entry "comtypes\gen\__init__.py" --match-file ".venv\Lib\site-packages\playwright\driver\node.exe" --match-file "src\apps\resources\google_desktop_oauth.json" --match-file "%BUILD_GENERATED_DIR%\tcltk\_tcl_data\init.tcl" --match-file "%BUILD_GENERATED_DIR%\tcltk\_tk_data\tk.tcl" --match-file "tools\frozen\comtypes\gen\__init__.py" > "%STEP_LOG%" 2>&1
 if errorlevel 1 (
   echo Failure
   echo PyInstaller archive validation failed.
@@ -163,11 +164,23 @@ if errorlevel 1 (
 )
 echo [ Success !! ]
 
+REM Check COM wrapper generation in the extracted bundle with the TEMP fallback blocked.
+echo | set /p="Validating frozen comtypes runtime..."
+call :clear_log
+".venv\Scripts\python.exe" -X utf8 -m tools.verify_frozen_startup "dist\%EXE_NAME%" --comtypes-runtime-smoke > "%STEP_LOG%" 2>&1
+if not "%ERRORLEVEL%"=="0" (
+  echo Failure
+  echo Frozen comtypes runtime validation failed.
+  call :print_log
+  exit /b 1
+)
+echo [ Success !! ]
+
 REM Exercise the bundled OAuth resource through the frozen importlib.resources loader
 echo | set /p="Validating frozen Google Calendar resource loader..."
 call :clear_log
-"dist\%EXE_NAME%" --google-calendar-resource-smoke > "%STEP_LOG%" 2>&1
-if errorlevel 1 (
+".venv\Scripts\python.exe" -X utf8 -m tools.verify_frozen_startup "dist\%EXE_NAME%" --google-calendar-resource-smoke > "%STEP_LOG%" 2>&1
+if not "%ERRORLEVEL%"=="0" (
   echo Failure
   echo Frozen Google Calendar resource loader validation failed.
   call :print_log
@@ -184,7 +197,7 @@ set "WINDOWS_SUPPORTER_SAVED_TEMP=%TEMP%"
 set "WINDOWS_SUPPORTER_SAVED_TMP=%TMP%"
 set "TEMP=%SystemRoot%\Temp"
 set "TMP=%SystemRoot%\Temp"
-"dist\%EXE_NAME%" --tcl-runtime-smoke > "%STEP_LOG%" 2>&1
+".venv\Scripts\python.exe" -X utf8 -m tools.verify_frozen_startup "dist\%EXE_NAME%" --tcl-runtime-smoke > "%STEP_LOG%" 2>&1
 set "TCL_RUNTIME_SMOKE_EXIT=%ERRORLEVEL%"
 set "TEMP=%WINDOWS_SUPPORTER_SAVED_TEMP%"
 set "TMP=%WINDOWS_SUPPORTER_SAVED_TMP%"
