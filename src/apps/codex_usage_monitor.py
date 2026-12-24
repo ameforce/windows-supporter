@@ -195,7 +195,7 @@ class _RefreshableTooltipLines(list):
         return
 
 
-USAGE_PAGE_PROBE_SCRIPT = r"""
+_USAGE_PAGE_PROBE_TEMPLATE = r"""
 async () => {
   const normalize = (value) =>
     String(value || '')
@@ -214,26 +214,7 @@ async () => {
     normalize(value).toLowerCase().replace(/[\s:：\-_|\t]/g, '');
   const valuePattern = /(\d+(?:\.\d+)?\s*\/\s*\d+(?:\.\d+)?)|(\d+(?:\.\d+)?\s*%)/;
   const headingTags = new Set(['H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
-  const aliases = {
-    five_hour_limit: ['5시간 사용 한도', '5시간한도', '5-hour usage limit', '5 hour usage limit', '5h usage limit'],
-    weekly_limit: ['주간 사용 한도', '주간한도', 'weekly usage limit', 'weekly limit'],
-    monthly_limit: ['월 사용 한도', '월간 사용 한도', '월간한도', 'monthly usage limit', 'monthly limit'],
-    gpt_5_3_codex_spark_five_hour_limit: [
-      'gpt-5.3-codex-spark 5시간 사용 한도',
-      'gpt-5.3 codex spark 5시간 사용 한도',
-      'gpt-5.3-codex-spark 5-hour usage limit',
-      'gpt-5.3 codex spark 5-hour usage limit',
-      'gpt-5.3-codex-spark 5 hour usage limit',
-    ],
-    gpt_5_3_codex_spark_weekly_limit: [
-      'gpt-5.3-codex-spark 주간 사용 한도',
-      'gpt-5.3 codex spark 주간 사용 한도',
-      'gpt-5.3-codex-spark weekly usage limit',
-      'gpt-5.3 codex spark weekly usage limit',
-      'gpt-5.3-codex-spark weekly limit',
-    ],
-    remaining_credit: ['남은 크레딧', '잔여 크레딧', '크레딧 남음', 'remaining credit', 'credits remaining'],
-  };
+  const aliases = __USAGE_METRIC_ALIASES__;
   const tabs = new URLSearchParams(location.search).getAll('tab');
   const legacyUsageRoute = location.origin === 'https://chatgpt.com'
     && location.pathname === '/' && location.hash.toLowerCase() === '#settings/usage'
@@ -447,6 +428,52 @@ async () => {
     }
     return identity;
   };
+  const metersByNode = new WeakMap();
+  const visibleMeters = (node) => {
+    if (!metersByNode.has(node)) {
+      metersByNode.set(node, Array.from(node.querySelectorAll('progress, [role="progressbar"]')).filter(isVisible));
+    }
+    return metersByNode.get(node);
+  };
+  // Slash dates in a reset row also match the numeric usage ratio.
+  const isResetRow = (text) =>
+    resetMarkerPattern.test(text) && !text.includes('%') && !getMetricKey(text);
+  const hasOwnHeading = (node) => {
+    if (getMetricKey(renderedText(node))) return true;
+    // Even an unknown card can have a title followed by a complete meter row.
+    const children = Array.from(node.children);
+    const row = children.find(child => visibleMeters(child).length && valuePattern.test(renderedText(child)));
+    if (!row) return false;
+    return children.slice(0, children.indexOf(row)).some(child => {
+      const title = normalize(renderedText(child));
+      return title && !valuePattern.test(title) && !resetMarkerPattern.test(title);
+    });
+  };
+  // A short common parent can name just one known limit while the first
+  // percentage and reset belong to another, newly renamed card.
+  const spansCards = (node, text) => {
+    if (visibleMeters(node).length > 1) return true;
+    if (!valuePattern.test(text)) return false;
+    if (/불러오는\s*중|\bloading\b/i.test(text)) return true;
+    // A card can show both used and remaining. Follow the reading through
+    // wrappers and look for a separate period title, even before it loads.
+    let branch = node;
+    while (branch) {
+      const children = Array.from(branch.children);
+      const readings = children.filter(child => {
+        const childText = renderedText(child);
+        return valuePattern.test(childText) && !isResetRow(childText);
+      });
+      if (readings.length > 1) return readings.some(child => getMetricKey(renderedText(child)));
+      const [reading] = readings;
+      if (!reading) break;
+      // A heading such as "Plan limits" alone does not identify a period.
+      if (children.some(child => child !== reading && getMetricKey(renderedText(child)))
+          && hasOwnHeading(reading)) return true;
+      branch = reading;
+    }
+    return false;
+  };
   const collectResetCandidates = (boundary, labelEl) => {
     const resetCandidates = [];
     const resetAtCandidates = [];
@@ -489,11 +516,25 @@ async () => {
       addNodeTree(node, true);
     }
     addNodeTree(boundary, false);
+    // Some cards put the deadline one row below the meter. Never search
+    // through the other cards or the reset-credit section for that row.
+    if (visibleMeters(boundary).length) {
+      const parent = boundary.parentElement;
+      if (!resetAtCandidates.length && parent && !spansCards(parent, renderedText(parent))) {
+        for (const sibling of parent.children) {
+          if (sibling === boundary) continue;
+          const text = normalize(renderedText(sibling));
+          if (isResetRow(text)) addNodeTree(sibling);
+        }
+      }
+      return { reset_candidates: resetCandidates, reset_at_candidates: resetAtCandidates };
+    }
     let current = labelEl;
     for (let depth = 0; current && current !== scope && depth < 5; depth += 1) {
       const parent = current.parentElement;
       if (!parent) break;
       const parentText = normalize(renderedText(parent));
+      if (spansCards(parent, parentText)) break;
       if (parentText && parentText.length <= 360 && countMetricLabels(parent) <= 3) {
         addNodeTree(parent, false);
       }
@@ -521,6 +562,7 @@ async () => {
     while (current && current !== scope) {
       const text = normalize(renderedText(current));
       if (text && text.length <= 260 && valuePattern.test(text)) {
+        if (spansCards(current, text)) break;
         const labelsInside = Array.from(current.querySelectorAll('*'))
           .map((el) => getMetricKey(renderedText(el)))
           .filter(Boolean);
@@ -544,22 +586,42 @@ async () => {
   };
   const metricBlocks = [];
   const seen = new Set();
+  // Ancestors are visited first. A meter inside a named card (notably
+  // Spark) must not introduce a second limit through its generic aria-label.
+  const labeledMeters = new Set();
   const elements = [scope, ...Array.from(scope.querySelectorAll('*'))];
   for (const element of elements) {
     const text = normalize(renderedText(element));
     if (!text || text.length > 120) continue;
-    const metricKey = getMetricKey(text);
+    let label = text;
+    let metricKey = getMetricKey(text);
+    if (!metricKey && valuePattern.test(text)) {
+      const meters = visibleMeters(element);
+      if (meters.length === 1 && !labeledMeters.has(meters[0])) {
+        label = normalize(meters[0].getAttribute('aria-label'));
+        metricKey = getMetricKey(label);
+      }
+    }
     if (!metricKey) continue;
     const boundary = findBoundary(element);
     const blockText = normalize(renderedText(boundary));
-    if (!blockText) continue;
+    if (!blockText || spansCards(boundary, blockText)) continue;
+    const [meter] = visibleMeters(boundary);
+    if (meter) {
+      // A loading neighbor may supply the only heading in a shared parent.
+      // Only a matching period can own the meter, including a model-specific
+      // title paired with its generic period label.
+      const meterKey = getMetricKey(meter.getAttribute('aria-label'));
+      if (meterKey && metricKey !== meterKey && !metricKey.endsWith('_' + meterKey)) continue;
+      if (metricKey !== 'remaining_credit') labeledMeters.add(meter);
+    }
     const dedupeKey = `${metricKey}::${blockText}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
     const resetInfo = collectResetCandidates(boundary, element);
     metricBlocks.push({
       metric_key: metricKey,
-      label_text: text,
+      label_text: label,
       block_text: blockText,
       heading_text: findHeading(boundary),
       value_candidates: collectValueCandidates(boundary, text),
@@ -595,10 +657,12 @@ async () => {
 USAGE_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     "five_hour_limit": (
         "5시간 사용 한도",
+        "5시간 단위 한도",
         "5시간한도",
         "5-hour usage limit",
         "5 hour usage limit",
         "5h usage limit",
+        "5-hour limit",
     ),
     "weekly_limit": (
         "주간 사용 한도",
@@ -615,8 +679,10 @@ USAGE_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     ),
     "gpt_5_3_codex_spark_five_hour_limit": (
         "gpt-5.3-codex-spark 5시간 사용 한도",
+        "gpt-5.3-codex-spark 5시간 단위 한도",
         "gpt-5.3 codex spark 5시간 사용 한도",
         "gpt-5.3-codex-spark 5-hour usage limit",
+        "gpt-5.3-codex-spark 5-hour limit",
         "gpt-5.3 codex spark 5-hour usage limit",
         "gpt-5.3-codex-spark 5 hour usage limit",
     ),
@@ -635,6 +701,12 @@ USAGE_METRIC_ALIASES: dict[str, tuple[str, ...]] = {
         "credits remaining",
     ),
 }
+
+# The browser and the snapshot parser must recognize the same card titles.
+USAGE_PAGE_PROBE_SCRIPT = _USAGE_PAGE_PROBE_TEMPLATE.replace(
+    "__USAGE_METRIC_ALIASES__", json.dumps(USAGE_METRIC_ALIASES, ensure_ascii=False)
+)
+
 
 def normalize_usage_value(value: str) -> str:
     text = str(value or "").replace("\r", "\n")
@@ -883,6 +955,12 @@ def _normalize_metric_candidate(key: str, value: str) -> str:
             return _format_remaining_percent(100.0 - (used / limit * 100.0))
         percent = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
         if percent:
+            if text.count("%") > 1:
+                remaining = re.search(
+                    r"(\d+(?:\.\d+)?)\s*%\s*(?:남음|remaining\b|left\b)", text, re.IGNORECASE
+                )
+                if remaining:
+                    return _format_remaining_percent(float(remaining.group(1)))
             parsed = float(percent.group(1))
             if _metric_value_is_explicitly_used(text):
                 parsed = 100.0 - parsed
