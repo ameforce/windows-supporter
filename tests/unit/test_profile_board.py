@@ -230,6 +230,63 @@ class ProfileBoardNativeTest(unittest.TestCase):
         self.assertIsNotNone(target)
         self.assertEqual(target[0], "pool")
 
+    def test_drag_into_open_second_row_flips_priority_and_survives_remount(self):
+        manager = make_manager(3)
+        a, b, c = [p["id"] for p in manager._settings["profiles"]]
+        manager._settings.update(taskbar_pane_distribution="balanced", taskbar_side_priority="left",
+                                 default_account_id=a)
+        view = self.view
+        view._codex = manager
+        view.mount(self.root)
+        view._stop_runtime_refresh()
+        self.root.deiconify()
+        self.root.update()
+        self.assertEqual(view._rendered_pane_assignment, {"left": [a, c], "right": [b], "pool": []})
+
+        def send(event, x, y, state=0):
+            canvas.event_generate(event, x=x-canvas.winfo_rootx(), y=y-canvas.winfo_rooty(),
+                                  rootx=x, rooty=y, state=state)
+            self.root.update()
+
+        for side, neighbor, expected in (("right", b, [b, a, c]), ("left", a, [a, b, c])):
+            canvas = view._profile_board.canvas
+            source = view._pane_card_widgets[c]
+            target = view._pane_card_widgets[neighbor]
+            # Keep both the title and the empty row beside it inside the viewport.
+            _, top, _, bottom = canvas.bbox("all")
+            canvas.yview_moveto(max(0, source.y - top - 60) / (bottom - top))
+            self.root.update()
+            px, py = source.winfo_rootx()+40, source.winfo_rooty()+12
+            x = target.winfo_rootx()+40
+            y = max(target.winfo_rooty()+target.winfo_height()+40, py+40)
+            self.assertLess(y, canvas.winfo_rooty()+canvas.winfo_height())
+            send("<Motion>", px, py)
+            send("<ButtonPress-1>", px, py)
+            self.assertEqual(view._drag_state["id"], c)
+            send("<B1-Motion>", x, y, state=256)
+            self.assertEqual(view._pane_drop_target_at(x, y), (side, 1))
+            send("<ButtonRelease-1>", x, y)
+            self.assertIsNone(view._drag_state)
+            self.assertEqual(view._rendered_pane_assignment[side], [neighbor, c])
+            self.assertEqual(view._taskbar_side_priority_var.get(), side)
+            self.assertIs(view._pane_card_widgets[c], source)
+            saved = manager.get_settings_snapshot()
+            self.assertEqual(saved["profile_order"], expected)
+            self.assertEqual(saved["selected_profile_ids"], expected)
+            self.assertEqual(saved["taskbar_side_priority"], side)
+            self.assertEqual(saved["default_account_id"], a)
+            view.mount(self.root)
+            view._stop_runtime_refresh()
+            self.root.update()
+            self.assertEqual(view._rendered_pane_assignment[side], [neighbor, c])
+            self.assertEqual(view._rendered_side_priority, side)
+            if side == "right":
+                self.assertEqual(len(manager.calls), 1)
+                self.assertTrue(view._save_settings())
+                self.assertEqual(manager.get_settings_snapshot()["default_account_id"], a)
+        self.assertEqual(len(manager.calls), 3)
+        self.assertEqual(view._rendered_pane_assignment, {"left": [a, c], "right": [b], "pool": []})
+
     def test_full_pool_swap_preserves_the_single_canvas_and_all_profiles(self):
         order = list(self.view._account_order)
         selected = self.view._rendered_pane_assignment["left"][0]

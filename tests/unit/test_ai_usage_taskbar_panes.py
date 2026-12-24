@@ -108,6 +108,54 @@ class ResolveTaskbarPaneAssignmentTest(unittest.TestCase):
 
 
 class PlanTaskbarDropTest(unittest.TestCase):
+    def test_move_to_other_open_row_preserves_every_other_card(self) -> None:
+        for side, peer in (("left", "right"), ("right", "left")):
+            for mode in ("balanced", "priority"):
+                order = ["a", "b", "c"] if mode == "balanced" else ["a", "c", "b"]
+                for dragged, remaining in (("c", "a"), ("a", "c")):
+                    for row in (0, 1):
+                        with self.subTest(side=side, mode=mode, dragged=dragged, row=row):
+                            plan = plan_taskbar_drop(order + ["d"], order, side, dragged, peer, row,
+                                                     distribution=mode)
+                            self.assertEqual(plan["priority"], peer)
+                            target = ["b"]
+                            target.insert(row, dragged)
+                            self.assertEqual(resolve_taskbar_pane_assignment(
+                                plan["order"], plan["selected"], plan["priority"], mode
+                            ), {side: [remaining], peer: target, "pool": ["d"]})
+
+    def test_pool_insertion_and_removal_preserve_the_unmoved_slots(self) -> None:
+        for mode in ("priority", "balanced"):
+            for side, peer in (("left", "right"), ("right", "left")):
+                with self.subTest(mode=mode, side=side):
+                    order = ["a", "b", "c", "d"] if mode == "balanced" else ["a", "c", "b", "d"]
+                    plan = plan_taskbar_drop(order, order, side, "c", "pool", 0, distribution=mode)
+                    self.assertEqual(plan["priority"], peer)
+                    self.assertEqual(resolve_taskbar_pane_assignment(
+                        plan["order"], plan["selected"], plan["priority"], mode
+                    ), {side: ["a"], peer: ["b", "d"], "pool": ["c"]})
+        plan = plan_taskbar_drop(["a", "b", "c"], ["a", "b"], "left", "c", "right", 1,
+                                 distribution="balanced")
+        self.assertEqual(plan["priority"], "right")
+        self.assertEqual(plan["selected"], ["b", "a", "c"])
+
+    def test_occupied_card_exchange_never_changes_priority(self) -> None:
+        for mode in ("balanced", "priority"):
+            plan = plan_taskbar_drop(["a", "b", "c"], ["a", "b", "c"], "right",
+                                     "a", "left", 0, target_profile_id="b" if mode == "balanced" else "c",
+                                     distribution=mode)
+            self.assertEqual(plan["priority"], "right")
+            self.assertEqual(plan["selected"], ["b", "a", "c"] if mode == "balanced" else ["c", "b", "a"])
+
+    def test_grouped_pair_follows_a_drop_into_the_empty_pane(self) -> None:
+        for selected in (["a"], ["a", "b"]):
+            for side, peer in (("left", "right"), ("right", "left")):
+                plan = plan_taskbar_drop(["a", "b"], selected, side, "b", peer, 0)
+                self.assertEqual(plan["priority"], peer)
+                self.assertEqual(resolve_taskbar_pane_assignment(
+                    plan["order"], plan["selected"], plan["priority"]
+                ), {side: [], peer: ["b", "a"], "pool": []})
+
     def test_reorder_within_left_pane(self) -> None:
         plan = plan_taskbar_drop(
             ["a", "b", "c", "d"], ["a", "b", "c", "d"], "left", "b", "left", 0
@@ -200,6 +248,12 @@ class PlanTaskbarDropTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_taskbar_drop(["a"], ["a"], "left", "zzz", "left", 0)
 
+    def test_gap_after_last_row_is_clamped(self) -> None:
+        order = ["a", "b", "c"]
+        plan = plan_taskbar_drop(order, order, "left", "c", "right", 10**100,
+                                 distribution="balanced")
+        self.assertEqual(plan["selected"], ["b", "a", "c"])
+
 
 class ApplyPaneDropTest(unittest.TestCase):
     def _build_view(self, *, order, selected, priority="left"):
@@ -223,6 +277,109 @@ class ApplyPaneDropTest(unittest.TestCase):
         view._autosave_now = _autosave_now  # type: ignore[method-assign]
         view._remount = _remount  # type: ignore[method-assign]
         return view
+
+    def test_priority_only_move_is_saved_once(self) -> None:
+        for mode in ("balanced", "priority"):
+            view = self._build_view(order=["a", "b"], selected=["a"])
+            view._taskbar_pane_distribution_var = _FakeVar(mode)
+            self.assertTrue(view._apply_pane_drop("a", "right", 0))
+            self.assertEqual(view._pane_ui_state(), (["a", "b"], ["a"], "right", mode))
+            self.assertEqual(view._autosave_calls, 1)
+            self.assertTrue(view._apply_pane_drop("a", "right", 0))
+            self.assertEqual(view._autosave_calls, 1)
+
+    def _saving_view(self):
+        from unittest.mock import Mock
+
+        monitor = Mock()
+        monitor.get_settings_snapshot.return_value = {
+            "default_account_id": "a", "profiles": [{"id": key} for key in "abc"],
+        }
+        monitor.update_settings.return_value = (True, None)
+        view = CodexUsageSettingsView(root=None, codex_monitor=monitor)
+        view._win = Mock()
+        view._enabled_var = view._taskbar_overlay_var = _FakeVar(True)
+        view._taskbar_side_priority_var = _FakeVar("left")
+        view._taskbar_pane_distribution_var = _FakeVar("balanced")
+        view._interval_var, view._tooltip_var = _FakeVar("10"), _FakeVar("7")
+        view._account_order = list("abc")
+        view._account_taskbar_selected_vars = {key: _FakeVar(True) for key in "abc"}
+        return view, monitor
+
+    def test_explicit_reorder_retains_default_through_busy_retry_only(self) -> None:
+        view, monitor = self._saving_view()
+        monitor.update_settings.side_effect = [(False, "profile_refresh_busy"), (True, None), (True, None)]
+        view._on_move_account("b", -1)
+        view._win.after.assert_called_once()
+        retry = view._win.after.call_args.args[1]
+        self.assertTrue(retry())
+        for call in monitor.update_settings.call_args_list:
+            self.assertEqual(call.args[0]["profile_order"], list("bac"))
+            self.assertEqual(call.args[0]["default_account_id"], "b")
+        # A later drag must preserve the current default from the manager.
+        monitor.get_settings_snapshot.return_value["default_account_id"] = "c"
+        self.assertTrue(view._apply_pane_drop("c", "right", 1))
+        self.assertEqual(monitor.update_settings.call_args.args[0]["default_account_id"], "c")
+
+    def test_busy_drop_keeps_only_the_previous_edit_for_retry(self) -> None:
+        view, monitor = self._saving_view()
+        busy = (False, "profile_refresh_busy")
+        monitor.update_settings.side_effect = [busy, busy, (True, None), busy]
+        view._win.after.side_effect = ["move", "retry", "drop"]
+        view._on_move_account("b", -1)
+        self.assertFalse(view._apply_pane_drop("c", "right", 1))
+        self.assertEqual(view._autosave_after_id, "retry")
+        self.assertTrue(view._win.after.call_args.args[1]())
+        payload = monitor.update_settings.call_args.args[0]
+        self.assertEqual(payload["profile_order"], list("bac"))
+        self.assertEqual(payload["taskbar_side_priority"], "left")
+        self.assertEqual(payload["default_account_id"], "b")
+        self.assertFalse(view._apply_pane_drop("c", "right", 1))
+        self.assertIsNone(view._autosave_after_id)
+
+    def test_failed_reorder_does_not_override_a_later_default(self) -> None:
+        view, monitor = self._saving_view()
+        monitor.update_settings.side_effect = [(False, "settings_save_failed"), (True, None)]
+        view._on_move_account("b", -1)
+        monitor.get_settings_snapshot.return_value["default_account_id"] = "c"
+        self.assertTrue(view._save_settings())
+        self.assertEqual(monitor.update_settings.call_args.args[0]["default_account_id"], "c")
+
+    def test_missing_settings_aborts_drop_then_retry_preserves_default(self) -> None:
+        view, monitor = self._saving_view()
+        settings = monitor.get_settings_snapshot.return_value
+        monitor.get_settings_snapshot.side_effect = [RuntimeError("unavailable"), settings]
+        self.assertFalse(view._apply_pane_drop("c", "right", 1))
+        monitor.update_settings.assert_not_called()
+        self.assertEqual(view._pane_ui_state(), (list("abc"), list("abc"), "left", "balanced"))
+        self.assertTrue(view._apply_pane_drop("c", "right", 1))
+        monitor.update_settings.assert_called_once()
+        payload = monitor.update_settings.call_args.args[0]
+        self.assertEqual(payload["default_account_id"], "a")
+        self.assertEqual(payload["taskbar_side_priority"], "right")
+        self.assertEqual(payload["profile_order"], list("bac"))
+
+    def test_save_error_restores_priority_order_and_pool(self) -> None:
+        for raises in (False, True):
+            view = self._build_view(order=["a", "b", "c"], selected=["a", "b"])
+            view._taskbar_pane_distribution_var = _FakeVar("balanced")
+            original = view._pane_ui_state()
+            calls = []
+
+            def save():
+                calls.append(view._pane_ui_state())
+                if raises:
+                    raise RuntimeError("save failed")
+                return False
+
+            view._autosave_now = save
+            if raises:
+                with self.assertRaisesRegex(RuntimeError, "save failed"):
+                    view._apply_pane_drop("c", "right", 1)
+            else:
+                self.assertFalse(view._apply_pane_drop("c", "right", 1))
+            self.assertEqual(calls, [(["b", "a", "c"], ["b", "a", "c"], "right", "balanced")])
+            self.assertEqual(view._pane_ui_state(), original)
 
     def test_drop_reorders_and_persists_selection(self) -> None:
         view = self._build_view(order=["a", "b", "c"], selected=["a", "b"])

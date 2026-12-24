@@ -107,6 +107,7 @@ class CodexUsageSettingsView:
         self._account_metric_visibility = {}
         self._account_detail_canvases = {}
         self._account_order: list[str] = []
+        self._pending_default_account_id: str | None = None
         self._pane_card_parent = None
         self._profile_menu = None
         self._profile_board = None
@@ -1759,33 +1760,42 @@ class CodexUsageSettingsView:
         plan = plan_taskbar_drop(order, selected, priority, dragged_id, target_side, target_index,
                                  target_profile_id=target_profile_id,
                                  distribution=distribution)
-        if plan["order"] == order and set(plan["selected"]) == set(selected):
+        if (plan["order"] == order and set(plan["selected"]) == set(selected)
+                and plan["priority"] == priority):
             return True
 
-        def apply_ui(new_order: list[str], new_selected: list[str]) -> None:
+        def apply_ui(new_order: list[str], new_selected: list[str], new_priority: str) -> None:
             self._account_order = list(new_order)
             selected_set = set(new_selected)
             was_loading = self._loading_settings
             self._loading_settings = True
             try:
+                self._set_var_if_changed(self._taskbar_side_priority_var, new_priority)
                 for profile_id, variable in self._account_taskbar_selected_vars.items():
                     self._set_var_if_changed(variable, profile_id in selected_set)
             finally:
                 self._loading_settings = was_loading
 
+        had_pending_save = self._autosave_after_id is not None
         self._cancel_pending_autosave()
-        apply_ui(plan["order"], plan["selected"])
+        apply_ui(plan["order"], plan["selected"], plan["priority"])
         try:
             saved = bool(self._autosave_now())
         except Exception:
-            apply_ui(order, selected)
+            apply_ui(order, selected, priority)
             self._cancel_pending_autosave()
             raise
         if not saved:
-            self._cancel_pending_autosave()
-            apply_ui(order, selected)
+            apply_ui(order, selected, priority)
+            # A busy retry reads the restored UI, so it can still save earlier edits.
+            if not had_pending_save:
+                self._cancel_pending_autosave()
             return False
-        self._set_status("교환하여 저장됨" if target_profile_id else "저장됨", level="ok")
+        if plan["priority"] != priority:
+            direction = "오른쪽" if plan["priority"] == "right" else "왼쪽"
+            self._set_status(f"{direction} 우선으로 변경하여 저장됨", level="ok")
+        else:
+            self._set_status("교환하여 저장됨" if target_profile_id else "저장됨", level="ok")
         return True
 
     def _restore_pane_card_rows(self) -> None:
@@ -2345,6 +2355,7 @@ class CodexUsageSettingsView:
                             pass
                 if loaded_order:
                     self._account_order = loaded_order
+                    self._pending_default_account_id = None
             self._set_status("", level="info")
         finally:
             self._loading_settings = False
@@ -2775,6 +2786,9 @@ class CodexUsageSettingsView:
         before_profiles = before_settings.get("profiles")
         if not isinstance(before_profiles, list):
             before_profiles = before_settings.get("accounts")
+        if self._account_order and not before_profiles:
+            self._set_status("현재 프로필을 불러오지 못했습니다. 다시 시도해 주세요.", level="error")
+            return None
         before_providers = {
             str(raw.get("id") or ""): str(raw.get("provider") or "codex").lower()
             for raw in before_profiles or []
@@ -2789,7 +2803,7 @@ class CodexUsageSettingsView:
             self._set_status(f"저장 실패: {parse_error}", level="error")
             return None
         tooltip_sec = self._parse_seconds(self._tooltip_var.get(), default=7.0)
-        accounts = self._build_account_settings_payload()
+        accounts = self._build_account_settings_payload(before_profiles)
         selected_profile_ids = [
             str(item.get("id") or "")
             for item in accounts
@@ -2833,7 +2847,13 @@ class CodexUsageSettingsView:
             except Exception:
                 pass
         if accounts:
-            payload["default_account_id"] = str(accounts[0].get("id") or "")
+            # Only an explicit account reorder changes the default login target.
+            default_id = self._pending_default_account_id
+            if default_id not in payload["profile_order"]:
+                default_id = before_settings.get("default_account_id")
+            payload["default_account_id"] = (
+                default_id if default_id in payload["profile_order"] else payload["profile_order"][0]
+            )
         return {
             "payload": payload,
             "before_providers": before_providers,
@@ -2854,6 +2874,8 @@ class CodexUsageSettingsView:
             ok = False
             err = str(exc)
         provider_changed = self._prepared_settings_changes_provider(prepared)
+        if update_ui and (ok or err != "profile_refresh_busy"):
+            self._pending_default_account_id = None
         if ok:
             if update_ui:
                 # 상자 배치가 바뀌는 저장(우선순위 뒤집기·표시 체크 변경)은
@@ -2911,17 +2933,14 @@ class CodexUsageSettingsView:
             return False
         prepared = self._build_settings_update()
         if prepared is None:
+            self._pending_default_account_id = None
             return False
         ok, error, _provider_changed = self._apply_settings_update(prepared)
         if not ok and bool(reschedule_transient) and error == "profile_refresh_busy":
             self._schedule_autosave(immediate_fallback=False)
         return bool(ok)
 
-    def _build_account_settings_payload(self) -> list[dict[str, Any]]:
-        settings = self._safe_get_settings()
-        accounts = settings.get("profiles")
-        if not isinstance(accounts, list):
-            accounts = settings.get("accounts")
+    def _build_account_settings_payload(self, accounts: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         if not isinstance(accounts, list):
             return []
         accounts_by_id = {
@@ -3371,6 +3390,8 @@ class CodexUsageSettingsView:
             return
         order[index], order[new_index] = order[new_index], order[index]
         self._account_order = order
+        # Keep this intent if a busy profile defers the settings write.
+        self._pending_default_account_id = order[0]
         if self._autosave_now():
             # 순서가 바뀌면 _apply_settings_update 안에서 상자 배치가
             # 함께 다시 그려지므로 중복 호출하지 않는다.
