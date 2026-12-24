@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum, unique
 import re
-from typing import Any
+from typing import Any, TypedDict
 
 
 @unique
@@ -117,6 +117,33 @@ def resolve_taskbar_pane_assignment(
     return {"left": list(left), "right": list(right), "pool": list(pool)}
 
 
+class TaskbarDropPlan(TypedDict):
+    order: list[str]
+    selected: list[str]
+    priority: str
+
+
+def _plan_pane_order(
+    panes: dict[str, list[str]], priority: str, distribution: TaskbarPaneDistribution,
+) -> TaskbarDropPlan | None:
+    """Encode the visual rows only when the settings and overlay can reproduce them."""
+    opposite = "left" if priority == "right" else "right"
+    for first, second in ((priority, opposite), (opposite, priority)):
+        columns = (panes[first], panes[second])
+        if distribution is TaskbarPaneDistribution.BALANCED:
+            selected = [
+                column[row]
+                for row in range(max(map(len, columns)))
+                for column in columns if row < len(column)
+            ]
+        else:
+            selected = panes[first] + panes[second]
+        order = selected + panes["pool"]
+        if resolve_taskbar_pane_assignment(order, selected, first, distribution) == panes:
+            return {"order": order, "selected": selected, "priority": first}
+    return None
+
+
 def plan_taskbar_drop(
     order: list[str] | tuple[str, ...],
     selected_ids: list[str] | tuple[str, ...] | set[str] | frozenset[str],
@@ -127,8 +154,8 @@ def plan_taskbar_drop(
     *,
     target_profile_id: str | None = None,
     distribution: object = DEFAULT_TASKBAR_PANE_DISTRIBUTION,
-) -> dict[str, list[str]]:
-    """Compute a new order/selection after a drag-and-drop gesture.
+) -> TaskbarDropPlan:
+    """Compute order, selection and priority together after a drag-and-drop gesture.
 
     ``target_side`` is one of ``"left"``, ``"right"`` or ``"pool"``.
     Dropping into a side pane marks the profile as taskbar-selected;
@@ -138,13 +165,9 @@ def plan_taskbar_drop(
 
     An occupied-card target swaps exactly those two profiles. A pool drop
     into a full selected set exchanges the nearest slot rather than failing.
-    A gap drop inserts into the global selected sequence at the
-    visual position, so a card pushed past a pane boundary shifts into
-    the peer pane instead of being rejected. Concretely the bottom gap
-    of the priority pane and the top gap of the opposite pane address
-    the same sequence index. The returned order is canonicalized as
-    selected-first; pool-only reorders may therefore move pool ids
-    after the selected prefix without changing the mapping.
+    Moving between panes preserves the other visible rows when possible,
+    changing priority only if the current direction cannot represent them.
+    Within-pane reorders and overflow keep the global insertion rules.
     """
     dragged = str(dragged_id or "").strip()
     if not dragged:
@@ -161,22 +184,10 @@ def plan_taskbar_drop(
     )
     side = normalize_taskbar_side_priority(priority).value
     distribution_value = normalize_taskbar_pane_distribution(distribution)
-    opposite_side = "left" if side == "right" else "right"
-    if distribution_value is TaskbarPaneDistribution.BALANCED:
-        priority_profiles = assignment[side]
-        opposite_profiles = assignment[opposite_side]
-        selected_seq = []
-        for index in range(max(len(priority_profiles), len(opposite_profiles))):
-            if index < len(priority_profiles):
-                selected_seq.append(priority_profiles[index])
-            if index < len(opposite_profiles):
-                selected_seq.append(opposite_profiles[index])
-    elif side == TaskbarSidePriority.RIGHT.value:
-        selected_seq = list(assignment["right"]) + list(assignment["left"])
-    else:
-        selected_seq = list(assignment["left"]) + list(assignment["right"])
+    selected_set = set(assignment["left"] + assignment["right"])
+    selected_seq = [item for item in normalized_order if item in selected_set]
     pool_seq = list(assignment["pool"])
-    was_selected = dragged in set(selected_seq)
+    was_selected = dragged in selected_set
     # An occupied card is a slot, not an insertion gap. Swap only the two
     # addressed identities, including their selection flags when promoting
     # from the pool. Other profiles must not slide into another side pane.
@@ -193,46 +204,32 @@ def plan_taskbar_drop(
             source_index = source.index(dragged)
             target_position = selected_seq.index(swap_id)
             source[source_index], selected_seq[target_position] = swap_id, dragged
-        return {"order": selected_seq + pool_seq, "selected": list(selected_seq)}
+        return {"order": selected_seq + pool_seq, "selected": selected_seq, "priority": side}
+
+    index = max(0, min(int(target_index), len(normalized_order)))
+    if dragged not in assignment[target]:
+        # The index is relative to visible rows, before conversion to global slots.
+        source_side = next(name for name, ids in assignment.items() if dragged in ids)
+        assignment[source_side].remove(dragged)
+        assignment[target].insert(index, dragged)
+        plan = _plan_pane_order(assignment, side, distribution_value)
+        if plan is not None:
+            return plan
+
+    # A full pane or a fixed distribution may preclude the exact split.
+    (selected_seq if was_selected else pool_seq).remove(dragged)
     if target == "pool":
-        if was_selected:
-            selected_seq.remove(dragged)
-        elif dragged in pool_seq:
-            pool_seq.remove(dragged)
-        index = max(0, min(int(target_index), len(pool_seq)))
         pool_seq.insert(index, dragged)
-        new_order = list(selected_seq) + list(pool_seq)
-        for item in normalized_order:
-            if item not in set(new_order):
-                new_order.append(item)
-        return {"order": new_order, "selected": list(selected_seq)}
-    # Dropping into a side pane inserts into the global selected sequence
-    # at the visual position. Profiles pushed past a pane boundary shift
-    # into the other pane instead of being rejected, so moves between two
-    # full panes behave like a reorder of the selected sequence.
-    if was_selected:
-        selected_seq.remove(dragged)
-    elif dragged in pool_seq:
-        pool_seq.remove(dragged)
     else:
-        raise ValueError("dragged profile is unknown")
-    if not was_selected and len(selected_seq) >= int(TASKBAR_SELECTED_LIMIT):
-        raise ValueError("taskbar-selected profiles exceed the maximum")
-    index = max(0, int(target_index))
-    if distribution_value is TaskbarPaneDistribution.BALANCED:
-        pane_offset = 0 if target == side else 1
-        insert_at = min(index * 2 + pane_offset, len(selected_seq))
-    else:
-        offset = 0 if target == side else int(TASKBAR_PANE_SIZE)
-        insert_at = min(offset + index, len(selected_seq))
-    selected_seq.insert(insert_at, dragged)
-    new_order = list(selected_seq) + [item for item in pool_seq if item != dragged]
-    # Preserve previously unseen ids (defensive: callers pass full order,
-    # so this is normally empty).
-    for item in normalized_order:
-        if item not in set(new_order):
-            new_order.append(item)
-    return {"order": new_order, "selected": list(selected_seq)}
+        if distribution_value is TaskbarPaneDistribution.BALANCED:
+            insert_at = index * 2 + (0 if target == side else 1)
+        else:
+            # With only two profiles this mode groups both on one side.
+            if len(selected_seq) < TASKBAR_PANE_SIZE:
+                side = target
+            insert_at = index + (0 if target == side else TASKBAR_PANE_SIZE)
+        selected_seq.insert(insert_at, dragged)
+    return {"order": selected_seq + pool_seq, "selected": selected_seq, "priority": side}
 
 
 @unique
