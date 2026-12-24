@@ -32,6 +32,10 @@ class BoardGroup:
         if "highlightbackground" in options:
             self.board.canvas.itemconfigure(self.outline, outline=options["highlightbackground"])
 
+    def set_height(self, height: int) -> None:
+        self.height = height
+        self.board.canvas.coords(self.outline, self.x, self.y, self.x+self.width, self.y+height)
+
     def winfo_rootx(self): return self.board.canvas.winfo_rootx() + self.x
     def winfo_rooty(self): return self.board.canvas.winfo_rooty() + self.y - int(self.board.canvas.canvasy(0))
     def winfo_width(self): return self.width
@@ -307,8 +311,7 @@ class ProfileBoard:
         for region in sorted((r for r in self.regions if r.group is group), key=lambda r:r.row):
             region.place_at(x+6, row_y, max(1,width-12))
             row_y += region.height+7
-        group.height = max(47, row_y-y)
-        self.canvas.coords(group.outline, x, y, x+width, y+group.height)
+        group.set_height(max(47, row_y-y))
         return group.height
 
     def layout(self):
@@ -323,6 +326,9 @@ class ProfileBoard:
                 column = (width-10)//2
                 left = self._layout_group(self.groups["left"], 1, origin, column)
                 right = self._layout_group(self.groups["right"], column+11, origin, width-column-10)
+                # The blank row beside a taller column is also a drop target.
+                if left != right:
+                    self.groups["left" if left < right else "right"].set_height(max(left, right))
                 next_y = origin+max(left,right)+10
             else:
                 next_y = origin+self._layout_group(self.groups["left"], 1, origin, width)+10
